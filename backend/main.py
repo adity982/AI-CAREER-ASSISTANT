@@ -1,6 +1,6 @@
 # main.py
 import os
-import PyPDF2
+from pypdf import PdfReader
 import io
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,16 +29,19 @@ app.add_middleware(
 
 # --- LangChain Setup with Google Gemini ---
 try:
-    llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.7)
+    # gemini-1.5-flash has been retired by Google; keep the model configurable.
+    llm = ChatGoogleGenerativeAI(model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), temperature=0.7)
 except Exception as e:
     print(f"Error initializing LLM: {e}")
     llm = None
+
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
 
 # --- Helper Function to Extract Text from PDF ---
 def extract_text_from_pdf(file_content: bytes) -> str:
     try:
         pdf_stream = io.BytesIO(file_content)
-        pdf_reader = PyPDF2.PdfReader(pdf_stream)
+        pdf_reader = PdfReader(pdf_stream)
         text = ""
         for page in pdf_reader.pages:
             text += page.extract_text() or ""
@@ -63,11 +66,18 @@ async def analyze_resume(
     if resume.content_type != 'application/pdf':
         raise HTTPException(status_code=400, detail="Please upload a PDF file.")
 
-    resume_content_bytes = await resume.read()
+    if not job_description.strip():
+        raise HTTPException(status_code=422, detail="Please paste the job description.")
+
+    resume_content_bytes = await resume.read(MAX_UPLOAD_BYTES + 1)
+    if len(resume_content_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="The PDF is larger than the upload limit.")
+
     resume_text = extract_text_from_pdf(resume_content_bytes)
 
-    if not resume_text:
-        raise HTTPException(status_code=500, detail="Could not read text from the PDF.")
+    if not resume_text or not resume_text.strip():
+        # A scanned or corrupt PDF is a problem with the upload, not the server.
+        raise HTTPException(status_code=422, detail="Could not read any text from the PDF. Is it a scanned image?")
 
     # --- The AI Analysis Prompt ---
     analysis_prompt_template = ChatPromptTemplate.from_template(
@@ -105,5 +115,6 @@ async def analyze_resume(
         return {"analysis": result.content}
     except Exception as e:
         print(f"Error during LLM invocation: {e}")
-        raise HTTPException(status_code=500, detail=f"An error occurred while analyzing the resume: {e}")
+        # Don't echo provider error text (it can include request details) to the browser.
+        raise HTTPException(status_code=502, detail="The AI model could not analyze the resume. Please try again.")
 
